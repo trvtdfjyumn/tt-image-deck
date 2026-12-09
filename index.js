@@ -16,8 +16,10 @@ const THUMB_QUALITY = 0.76;
 const UPLOAD_MAX_EDGE = 1600;
 const UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
 const THUMB_CONCURRENCY = 2;
-const STRIP_MIN = 4;
-const STRIP_MAX = 16;
+const STRIP_COLUMNS = 10;
+const STRIP_CELL_MIN = 64;
+const STRIP_CELL_MAX = 160;
+const STRIP_CELL_DEFAULT = 110;
 const GRID_MIN = 1;
 const GRID_MAX = 6;
 
@@ -197,14 +199,14 @@ function normalizeLibrary(raw) {
 
     const current = raw?.currentFolderId;
     const layout = raw?.layout === 'grid' ? 'grid' : 'ten';
-    const stripColumns = Math.min(STRIP_MAX, Math.max(STRIP_MIN, Math.round(Number(raw?.stripColumns) || 10)));
+    const stripCell = Math.min(STRIP_CELL_MAX, Math.max(STRIP_CELL_MIN, Math.round(Number(raw?.stripCell) || STRIP_CELL_DEFAULT)));
     const gridColumns = Math.min(GRID_MAX, Math.max(GRID_MIN, Math.round(Number(raw?.gridColumns) || 2)));
     return {
         folders,
         images,
         currentFolderId: folders.some(folder => folder.id === current) ? current : folders[0].id,
         layout,
-        stripColumns,
+        stripCell,
         gridColumns,
     };
 }
@@ -673,9 +675,9 @@ function onPanelClick(event) {
         } else if (action === 'unarm') {
             clearArmed();
         } else if (action === 'zoom-in') {
-            setColumns(1);
+            adjustSize(1);
         } else if (action === 'zoom-out') {
-            setColumns(-1);
+            adjustSize(-1);
         } else if (action === 'toggle-layout') {
             toggleLayout();
         } else if (action === 'delete-image') {
@@ -719,46 +721,45 @@ function onPanelClick(event) {
     }
 }
 
-function currentColumns() {
-    return library.layout === 'grid' ? library.gridColumns : library.stripColumns;
-}
-
-function columnLimits() {
-    return library.layout === 'grid'
-        ? { min: GRID_MIN, max: GRID_MAX }
-        : { min: STRIP_MIN, max: STRIP_MAX };
-}
-
-function setColumnCount(value, persist = true) {
-    const { min, max } = columnLimits();
-    const columns = Math.min(max, Math.max(min, Math.round(Number(value) || min)));
-    if (library.layout === 'grid') {
-        if (library.gridColumns === columns) {
-            return;
-        }
-        library.gridColumns = columns;
-    } else {
-        if (library.stripColumns === columns) {
-            return;
-        }
-        library.stripColumns = columns;
+function setGridColumns(value, persist = true) {
+    const columns = Math.min(GRID_MAX, Math.max(GRID_MIN, Math.round(Number(value) || GRID_MIN)));
+    if (library.gridColumns === columns) {
+        return;
     }
+    library.gridColumns = columns;
     if (persist) {
         schedulePersist();
     }
     applyZoom();
 }
 
-function setColumns(delta) {
-    setColumnCount(currentColumns() + Number(delta));
-    toast(`每排 ${currentColumns()} 个`);
+function setStripCell(value, persist = true) {
+    const cell = Math.min(STRIP_CELL_MAX, Math.max(STRIP_CELL_MIN, Math.round(Number(value) || STRIP_CELL_DEFAULT)));
+    if (library.stripCell === cell) {
+        return;
+    }
+    library.stripCell = cell;
+    if (persist) {
+        schedulePersist();
+    }
+    applyZoom();
+}
+
+function adjustSize(delta) {
+    if (library.layout === 'grid') {
+        setGridColumns(library.gridColumns + Number(delta));
+        toast(`每排 ${library.gridColumns} 个`);
+    } else {
+        setStripCell(library.stripCell + Number(delta) * 12);
+        toast(`缩略图 ${library.stripCell}px`);
+    }
 }
 
 function toggleLayout() {
     library.layout = library.layout === 'grid' ? 'ten' : 'grid';
     schedulePersist();
     applyZoom();
-    toast(library.layout === 'ten' ? '已切换：每排小图' : '已切换：大图网格');
+    toast(library.layout === 'ten' ? '已切换：横排拖动视图' : '已切换：大图网格');
 }
 
 function applyZoom() {
@@ -766,31 +767,48 @@ function applyZoom() {
         return;
     }
     const ten = library.layout !== 'grid';
-    const columns = currentColumns();
-    const { min, max } = columnLimits();
-
     els.root.classList.toggle('is-ten', ten);
     els.grid.classList.toggle('is-ten', ten);
-    els.grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
 
+    if (ten) {
+        els.grid.style.gridTemplateColumns = `repeat(${STRIP_COLUMNS}, ${library.stripCell}px)`;
+        els.grid.style.overflowX = 'auto';
+        els.grid.style.touchAction = 'pan-x pan-y';
+        if (els.zoomLabel) {
+            els.zoomLabel.textContent = `${library.stripCell}px`;
+        }
+        if (els.zoomIn) {
+            els.zoomIn.disabled = library.stripCell >= STRIP_CELL_MAX;
+        }
+        if (els.zoomOut) {
+            els.zoomOut.disabled = library.stripCell <= STRIP_CELL_MIN;
+        }
+        if (els.layoutBtn) {
+            els.layoutBtn.title = '切换到大图网格';
+            els.layoutBtn.innerHTML = '<i class="fa-solid fa-table-cells"></i>';
+        }
+        return;
+    }
+
+    els.grid.style.gridTemplateColumns = `repeat(${library.gridColumns}, minmax(0, 1fr))`;
+    els.grid.style.overflowX = 'hidden';
+    els.grid.style.touchAction = 'pan-y';
     if (els.zoomLabel) {
-        els.zoomLabel.textContent = `${columns}列`;
+        els.zoomLabel.textContent = `${library.gridColumns}列`;
     }
     if (els.zoomIn) {
-        els.zoomIn.disabled = columns >= max;
+        els.zoomIn.disabled = library.gridColumns >= GRID_MAX;
     }
     if (els.zoomOut) {
-        els.zoomOut.disabled = columns <= min;
+        els.zoomOut.disabled = library.gridColumns <= GRID_MIN;
     }
     if (els.layoutBtn) {
-        els.layoutBtn.title = ten ? '切换到大图网格' : '切换到每排小图';
-        els.layoutBtn.innerHTML = ten
-            ? '<i class="fa-solid fa-table-cells"></i>'
-            : '<i class="fa-solid fa-grip"></i>';
+        els.layoutBtn.title = '切换到横排拖动视图';
+        els.layoutBtn.innerHTML = '<i class="fa-solid fa-grip"></i>';
     }
 }
 
-/* pinch to change the number of columns */
+/* pinch to change the tile size / column count */
 let pinchState = null;
 let pinchBlockClickUntil = 0;
 
@@ -804,7 +822,8 @@ function onGridTouchStart(event) {
     }
     pinchState = {
         distance: touchDistance(event.touches[0], event.touches[1]),
-        base: currentColumns(),
+        stripCell: library.stripCell,
+        gridColumns: library.gridColumns,
     };
     pinchBlockClickUntil = Date.now() + 400;
 }
@@ -817,7 +836,12 @@ function onGridTouchMove(event) {
         event.preventDefault();
     }
     const distance = touchDistance(event.touches[0], event.touches[1]);
-    setColumnCount(pinchState.base * (distance / pinchState.distance), false);
+    const ratio = distance / pinchState.distance;
+    if (library.layout === 'grid') {
+        setGridColumns(Math.round(pinchState.gridColumns / ratio), false);
+    } else {
+        setStripCell(Math.round(pinchState.stripCell * ratio), false);
+    }
     pinchBlockClickUntil = Date.now() + 400;
 }
 

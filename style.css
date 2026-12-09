@@ -184,6 +184,9 @@
 
 .imgdeck-grid.is-ten {
     gap: 4px;
+    justify-content: start;
+    align-content: start;
+    -webkit-overflow-scrolling: touch;
 }
 
 .imgdeck-grid.is-ten .imgdeck-tile {

@@ -1,18 +1,21 @@
 /**
  * Image Deck — 图片库
  *
- * A small local image library for TauriTavern (and SillyTavern):
- * keep images in folders, tap one, and it rides along with your next
- * chat message so the model can see it.
+ * A local image library for TauriTavern (and SillyTavern):
+ * folders, many images, thumbnails, windowed rendering, and one image
+ * riding along with your next chat message.
  */
 
 const NS = 'image-deck';
 const LS_PREFIX = 'imgdeck.';
 const PANEL_ID = 'imgdeck-root';
 const DEFAULT_FOLDER_ID = 'default';
-const MAX_IMAGE_EDGE = 1400;
-const IMAGE_QUALITY = 0.86;
-const MAX_ORIGINAL_BYTES = 3 * 1024 * 1024;
+const PAGE_SIZE = 60;
+const THUMB_EDGE = 320;
+const THUMB_QUALITY = 0.76;
+const UPLOAD_MAX_EDGE = 1600;
+const UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
+const THUMB_CONCURRENCY = 2;
 
 let ctx = null;
 let store = null;
@@ -23,8 +26,16 @@ let els = {};
 let toastTimer = null;
 let imageSalt = 0;
 
-const imageUrlCache = new Map();
+let visibleCount = 0;
+let gridObserver = null;
+let persistTimer = null;
+
+const thumbUrlCache = new Map();
+const originalUrlCache = new Map();
 const uploadCache = new Map();
+const thumbQueue = [];
+const thumbQueued = new Set();
+let thumbActive = 0;
 
 /* ------------------------------------------------------------------ *
  * Boot
@@ -150,13 +161,15 @@ function normalizeLibrary(raw) {
 
     const images = [];
     if (raw && Array.isArray(raw.images)) {
+        const seenImages = new Set();
         for (const image of raw.images) {
-            if (!image || typeof image !== 'object' || typeof image.id !== 'string') {
+            if (!image || typeof image !== 'object' || typeof image.id !== 'string' || seenImages.has(image.id)) {
                 continue;
             }
             if (typeof image.key !== 'string' && typeof image.dataUrl !== 'string') {
                 continue;
             }
+            seenImages.add(image.id);
             const folderId = folders.some(folder => folder.id === image.folderId)
                 ? image.folderId
                 : DEFAULT_FOLDER_ID;
@@ -165,6 +178,9 @@ function normalizeLibrary(raw) {
                 folderId,
                 key: typeof image.key === 'string' ? image.key : null,
                 dataUrl: typeof image.dataUrl === 'string' ? image.dataUrl : null,
+                thumbKey: typeof image.thumbKey === 'string' ? image.thumbKey : null,
+                thumbDataUrl: typeof image.thumbDataUrl === 'string' ? image.thumbDataUrl : null,
+                thumbFailed: Boolean(image.thumbFailed),
                 mime: typeof image.mime === 'string' ? image.mime : 'image/png',
                 name: typeof image.name === 'string' && image.name.trim()
                     ? image.name.trim().slice(0, 80)
@@ -184,6 +200,16 @@ function normalizeLibrary(raw) {
 
 async function persistLibrary() {
     await storeSet('library', library);
+}
+
+function schedulePersist() {
+    if (persistTimer) {
+        return;
+    }
+    persistTimer = window.setTimeout(() => {
+        persistTimer = null;
+        persistLibrary().catch(error => console.warn('[image-deck] save failed', error));
+    }, 800);
 }
 
 /* ------------------------------------------------------------------ *
@@ -223,7 +249,7 @@ function syncArmed() {
         armedId = null;
         writeArmedId(null);
     }
-    render();
+    updateArmedUI();
 }
 
 function armImage(image) {
@@ -233,7 +259,7 @@ function armImage(image) {
     }
     armedId = image.id;
     writeArmedId(image.id);
-    render();
+    updateArmedUI();
     toast('已选中：下一条消息会带上这张图');
 }
 
@@ -243,7 +269,7 @@ function clearArmed(silent = false) {
     }
     armedId = null;
     writeArmedId(null);
-    render();
+    updateArmedUI();
     if (!silent) {
         toast('已取消带图');
     }
@@ -271,31 +297,12 @@ function imagesIn(folderId) {
         .sort((a, b) => b.createdAt - a.createdAt);
 }
 
-async function imageUrlFor(image) {
-    if (!image) {
-        return '';
+function folderCounts() {
+    const counts = new Map();
+    for (const image of library.images) {
+        counts.set(image.folderId, (counts.get(image.folderId) || 0) + 1);
     }
-    if (image.dataUrl) {
-        return image.dataUrl;
-    }
-    if (!image.key) {
-        return '';
-    }
-    if (imageUrlCache.has(image.key)) {
-        return imageUrlCache.get(image.key);
-    }
-    try {
-        const blob = store ? await store.getBlob({ namespace: NS, key: image.key }) : null;
-        if (!blob) {
-            return '';
-        }
-        const url = URL.createObjectURL(blob);
-        imageUrlCache.set(image.key, url);
-        return url;
-    } catch (error) {
-        console.warn('[image-deck] blob read failed', error);
-        return '';
-    }
+    return counts;
 }
 
 async function imageBlob(image) {
@@ -318,6 +325,160 @@ async function imageBlob(image) {
     }
 }
 
+async function thumbUrlNow(image) {
+    if (!image) {
+        return '';
+    }
+    if (image.thumbDataUrl) {
+        return image.thumbDataUrl;
+    }
+    if (!image.thumbKey || !store) {
+        return '';
+    }
+    if (thumbUrlCache.has(image.thumbKey)) {
+        return thumbUrlCache.get(image.thumbKey);
+    }
+    try {
+        const blob = await store.getBlob({ namespace: NS, key: image.thumbKey });
+        if (!blob) {
+            return '';
+        }
+        const url = URL.createObjectURL(blob);
+        thumbUrlCache.set(image.thumbKey, url);
+        return url;
+    } catch (error) {
+        console.warn('[image-deck] thumb read failed', error);
+        return '';
+    }
+}
+
+async function originalUrl(image) {
+    if (!image) {
+        return '';
+    }
+    if (image.dataUrl) {
+        return image.dataUrl;
+    }
+    if (!image.key) {
+        return '';
+    }
+    if (originalUrlCache.has(image.key)) {
+        return originalUrlCache.get(image.key);
+    }
+    const blob = await imageBlob(image);
+    if (!blob) {
+        return '';
+    }
+    const url = URL.createObjectURL(blob);
+    originalUrlCache.set(image.key, url);
+    return url;
+}
+
+/* ------------------------------------------------------------------ *
+ * Thumbnails — generated in the background, two at a time
+ * ------------------------------------------------------------------ */
+
+function enqueueThumb(image) {
+    if (!image || image.thumbKey || image.thumbDataUrl || image.thumbFailed || thumbQueued.has(image.id)) {
+        return;
+    }
+    thumbQueued.add(image.id);
+    thumbQueue.push(image);
+    pumpThumbs();
+}
+
+function pumpThumbs() {
+    while (thumbActive < THUMB_CONCURRENCY && thumbQueue.length) {
+        const image = thumbQueue.shift();
+        thumbActive += 1;
+        generateThumb(image)
+            .catch(error => console.warn('[image-deck] thumb failed', error))
+            .finally(() => {
+                thumbActive -= 1;
+                thumbQueued.delete(image.id);
+                pumpThumbs();
+            });
+    }
+}
+
+async function generateThumb(image) {
+    const blob = await imageBlob(image);
+    if (!blob) {
+        return;
+    }
+    const thumb = await resizeBlob(blob, THUMB_EDGE, THUMB_QUALITY);
+    if (!thumb) {
+        image.thumbFailed = true;
+        schedulePersist();
+        await applyOriginalThumb(image);
+        return;
+    }
+    if (store) {
+        const key = `thumb_${image.id}.webp`;
+        await store.setBlob({ namespace: NS, key, data: thumb });
+        image.thumbKey = key;
+        const url = URL.createObjectURL(thumb);
+        thumbUrlCache.set(key, url);
+    } else {
+        image.thumbDataUrl = await blobToDataUrl(thumb);
+    }
+    applyThumbToTiles(image);
+    schedulePersist();
+}
+
+async function applyOriginalThumb(image) {
+    const url = await originalUrl(image);
+    if (url) {
+        image.thumbDataUrl = null;
+        for (const img of document.querySelectorAll(`.imgdeck-tile[data-image-id="${cssEscape(image.id)}"] img`)) {
+            img.src = url;
+        }
+    }
+}
+
+function applyThumbToTiles(image) {
+    const url = image.thumbDataUrl
+        || (image.thumbKey ? thumbUrlCache.get(image.thumbKey) : '');
+    if (!url) {
+        return;
+    }
+    for (const img of document.querySelectorAll(`.imgdeck-tile[data-image-id="${cssEscape(image.id)}"] img`)) {
+        img.src = url;
+    }
+}
+
+function cssEscape(value) {
+    if (window.CSS?.escape) {
+        return window.CSS.escape(value);
+    }
+    return String(value).replace(/["\\]/g, '\\$&');
+}
+
+async function resizeBlob(blob, maxEdge, quality) {
+    let bitmap = null;
+    try {
+        try {
+            bitmap = await createImageBitmap(blob, { resizeWidth: maxEdge, resizeQuality: 'low' });
+        } catch {
+            bitmap = await createImageBitmap(blob);
+        }
+        const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+        const width = Math.max(1, Math.round(bitmap.width * scale));
+        const height = Math.max(1, Math.round(bitmap.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d');
+        context.drawImage(bitmap, 0, 0, width, height);
+        return await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', quality));
+    } catch (error) {
+        console.warn('[image-deck] resize failed', error);
+        return null;
+    } finally {
+        bitmap?.close?.();
+    }
+}
+
 function blobToDataUrl(blob) {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -333,115 +494,15 @@ async function blobToBase64(blob) {
 }
 
 function extFromMime(mime) {
-    const map = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
-    return map[String(mime || '').toLowerCase()] || 'png';
-}
-
-async function normalizeImage(file) {
-    if (!file) {
-        throw new Error('没有选择图片');
-    }
-    const type = file.type || '';
-    if (!type.startsWith('image/') && !/\.(png|jpe?g|webp|gif|avif)$/i.test(file.name || '')) {
-        throw new Error('不是图片文件');
-    }
-    if (type === 'image/gif' || (file.size <= MAX_ORIGINAL_BYTES
-        && (type === 'image/png' || type === 'image/webp' || type === 'image/jpeg'))) {
-        return file;
-    }
-
-    try {
-        const bitmap = await createImageBitmap(file);
-        const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(bitmap.width, bitmap.height));
-        const width = Math.max(1, Math.round(bitmap.width * scale));
-        const height = Math.max(1, Math.round(bitmap.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
-        bitmap.close?.();
-        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', IMAGE_QUALITY));
-        if (blob && blob.size > 0 && blob.size < file.size) {
-            return blob;
-        }
-    } catch (error) {
-        console.warn('[image-deck] image resize failed', error);
-    }
-    return file;
-}
-
-async function storeImageRecord(blob, name) {
-    const mime = blob.type || 'image/png';
-    const id = makeId();
-    let key = null;
-    let dataUrl = null;
-    if (store) {
-        key = `${nextKey()}.${extFromMime(mime)}`;
-        await store.setBlob({ namespace: NS, key, data: blob });
-    } else {
-        dataUrl = await blobToDataUrl(blob);
-    }
-    return {
-        id,
-        folderId: library.currentFolderId,
-        key,
-        dataUrl,
-        mime,
-        name: String(name || '图片').slice(0, 80),
-        createdAt: Date.now(),
+    const map = {
+        'image/png': 'png',
+        'image/jpeg': 'jpg',
+        'image/jpg': 'jpg',
+        'image/webp': 'webp',
+        'image/gif': 'gif',
+        'image/avif': 'avif',
     };
-}
-
-async function deleteImage(image) {
-    if (!image) {
-        return;
-    }
-    if (store && image.key) {
-        try {
-            await store.deleteBlob({ namespace: NS, key: image.key });
-            imageUrlCache.delete(image.key);
-        } catch (error) {
-            console.warn('[image-deck] blob delete failed', error);
-        }
-    }
-    library.images = library.images.filter(item => item.id !== image.id);
-    if (armedId === image.id) {
-        clearArmed(true);
-    }
-    await persistLibrary();
-    render();
-}
-
-async function uploadImage(image) {
-    const cacheKey = image.key || image.id;
-    if (uploadCache.has(cacheKey)) {
-        return uploadCache.get(cacheKey);
-    }
-    const blob = await imageBlob(image);
-    if (!blob) {
-        throw new Error('图片读取失败');
-    }
-    const response = await fetch('/api/images/upload', {
-        method: 'POST',
-        headers: ctx?.getRequestHeaders
-            ? ctx.getRequestHeaders()
-            : { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            image: await blobToBase64(blob),
-            format: extFromMime(blob.type),
-            ch_name: 'image-deck',
-            filename: `img_${image.id}`,
-        }),
-    });
-    if (!response.ok) {
-        throw new Error(`上传图片失败（HTTP ${response.status}）`);
-    }
-    const data = await response.json().catch(() => null);
-    if (!data?.path) {
-        throw new Error('上传图片失败（没有返回路径）');
-    }
-    uploadCache.set(cacheKey, data.path);
-    return data.path;
+    return map[String(mime || '').toLowerCase()] || 'png';
 }
 
 /* ------------------------------------------------------------------ *
@@ -499,6 +560,11 @@ function buildPanel() {
         toast: root.querySelector('#imgdeck-toast'),
         fileInput: root.querySelector('#imgdeck-file-input'),
     };
+
+    els.sentinel = document.createElement('div');
+    els.sentinel.className = 'imgdeck-more';
+    els.sentinel.hidden = true;
+    els.sentinel.addEventListener('click', loadMoreTiles);
 
     root.addEventListener('click', onPanelClick);
     els.fileInput.addEventListener('change', onFilesPicked);
@@ -593,14 +659,18 @@ function render() {
         return;
     }
     renderFolders();
-    renderGrid();
+    resetGrid();
     renderArmed();
-    const total = library.images.length;
-    els.count.textContent = total ? String(total) : '';
+    updateCount();
+}
+
+function updateCount() {
+    els.count.textContent = library.images.length ? String(library.images.length) : '';
 }
 
 function renderFolders() {
     els.folders.textContent = '';
+    const counts = folderCounts();
     for (const folder of library.folders) {
         const chip = document.createElement('button');
         chip.type = 'button';
@@ -611,7 +681,7 @@ function renderFolders() {
         const name = document.createElement('span');
         name.textContent = folder.name;
         const count = document.createElement('em');
-        count.textContent = String(imagesIn(folder.id).length);
+        count.textContent = String(counts.get(folder.id) || 0);
         chip.append(name, count);
 
         if (folderEditing && folder.id !== DEFAULT_FOLDER_ID) {
@@ -628,53 +698,138 @@ function renderFolders() {
     }
 }
 
-function renderGrid() {
+function resetGrid() {
+    if (gridObserver) {
+        gridObserver.disconnect();
+        gridObserver = null;
+    }
     els.grid.textContent = '';
+    visibleCount = 0;
+    els.grid.scrollTop = 0;
+    loadMoreTiles();
+}
+
+function loadMoreTiles() {
+    if (!els.grid) {
+        return;
+    }
     const images = imagesIn(library.currentFolderId);
-    for (const image of images) {
-        const tile = document.createElement('button');
-        tile.type = 'button';
-        tile.className = `imgdeck-tile${armedId === image.id ? ' is-armed' : ''}`;
-        tile.dataset.imageId = image.id;
-        tile.title = armedId === image.id ? '已选中，下一条消息带图' : '选中这张图';
-
-        const img = new Image();
-        img.alt = image.name || '';
-        tile.appendChild(img);
-        imageUrlFor(image).then(url => {
-            if (url && img.isConnected) {
-                img.src = url;
-            }
-        });
-
-        if (armedId === image.id) {
-            const check = document.createElement('span');
-            check.className = 'imgdeck-tile-check';
-            check.innerHTML = '<i class="fa-solid fa-check"></i>';
-            tile.appendChild(check);
-        }
-
-        const remove = document.createElement('span');
-        remove.className = 'imgdeck-tile-x';
-        remove.dataset.act = 'delete-image';
-        remove.dataset.id = image.id;
-        remove.title = '删除这张图';
-        remove.innerHTML = '<i class="fa-solid fa-xmark"></i>';
-        tile.appendChild(remove);
-
-        els.grid.appendChild(tile);
+    if (!images.length) {
+        els.grid.hidden = true;
+        els.empty.hidden = false;
+        els.sentinel.hidden = true;
+        return;
     }
 
-    els.empty.hidden = images.length > 0;
-    els.grid.hidden = images.length === 0;
+    els.grid.hidden = false;
+    els.empty.hidden = true;
+    if (els.sentinel.parentNode !== els.grid) {
+        els.grid.appendChild(els.sentinel);
+    }
+
+    const end = Math.min(images.length, visibleCount + PAGE_SIZE);
+    for (let index = visibleCount; index < end; index++) {
+        appendTile(images[index]);
+    }
+    visibleCount = end;
+
+    els.grid.appendChild(els.sentinel);
+    els.sentinel.hidden = visibleCount >= images.length;
+    els.sentinel.textContent = els.sentinel.hidden
+        ? ''
+        : `继续加载（${visibleCount}/${images.length}）`;
+
+    if (!els.sentinel.hidden && 'IntersectionObserver' in window) {
+        if (!gridObserver) {
+            gridObserver = new IntersectionObserver(entries => {
+                if (entries.some(entry => entry.isIntersecting)) {
+                    loadMoreTiles();
+                }
+            }, { root: els.grid, rootMargin: '400px' });
+        }
+        gridObserver.observe(els.sentinel);
+    }
+}
+
+function appendTile(image) {
+    const tile = document.createElement('button');
+    tile.type = 'button';
+    tile.className = `imgdeck-tile${armedId === image.id ? ' is-armed' : ''}`;
+    tile.dataset.imageId = image.id;
+    tile.title = armedId === image.id ? '已选中，下一条消息带图' : '选中这张图';
+
+    const img = new Image();
+    img.alt = image.name || '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    tile.appendChild(img);
+
+    if (armedId === image.id) {
+        tile.appendChild(makeCheck());
+    }
+
+    const remove = document.createElement('span');
+    remove.className = 'imgdeck-tile-x';
+    remove.dataset.act = 'delete-image';
+    remove.dataset.id = image.id;
+    remove.title = '删除这张图';
+    remove.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+    tile.appendChild(remove);
+
+    els.grid.insertBefore(tile, els.sentinel);
+
+    fillThumb(img, image);
+}
+
+function makeCheck() {
+    const check = document.createElement('span');
+    check.className = 'imgdeck-tile-check';
+    check.innerHTML = '<i class="fa-solid fa-check"></i>';
+    return check;
+}
+
+async function fillThumb(img, image) {
+    if (image.thumbFailed) {
+        const fallback = await originalUrl(image);
+        if (fallback && img.isConnected) {
+            img.src = fallback;
+        }
+        return;
+    }
+    const url = await thumbUrlNow(image);
+    if (url) {
+        if (img.isConnected) {
+            img.src = url;
+        }
+        return;
+    }
+    if (image.thumbKey || image.thumbDataUrl) {
+        return;
+    }
+    enqueueThumb(image);
+}
+
+function updateArmedUI() {
+    if (!els.grid) {
+        return;
+    }
+    for (const tile of els.grid.querySelectorAll('.imgdeck-tile')) {
+        const isArmed = tile.dataset.imageId === armedId;
+        tile.classList.toggle('is-armed', isArmed);
+        tile.title = isArmed ? '已选中，下一条消息带图' : '选中这张图';
+        const existing = tile.querySelector('.imgdeck-tile-check');
+        if (isArmed && !existing) {
+            tile.appendChild(makeCheck());
+        } else if (!isArmed && existing) {
+            existing.remove();
+        }
+    }
+    renderArmed();
 }
 
 function renderArmed() {
     const armed = armedId ? library.images.find(image => image.id === armedId) : null;
     els.armed.hidden = !armed;
-    if (armed) {
-        els.armed.querySelector('span').innerHTML = '<i class="fa-solid fa-image"></i> 下一条消息会带上这张图';
-    }
 }
 
 function setFabVisible(visible) {
@@ -736,7 +891,7 @@ async function renameFolder(folder) {
     }
     folder.name = name.slice(0, 48);
     await persistLibrary();
-    render();
+    renderFolders();
 }
 
 async function deleteFolderConfirmed(folder) {
@@ -762,7 +917,7 @@ async function deleteFolderConfirmed(folder) {
 }
 
 /* ------------------------------------------------------------------ *
- * Images
+ * Import — store originals fast, thumbnails fill in later
  * ------------------------------------------------------------------ */
 
 async function onFilesPicked() {
@@ -771,32 +926,166 @@ async function onFilesPicked() {
     if (!files.length) {
         return;
     }
+
+    const folderId = library.currentFolderId;
     let added = 0;
-    for (const file of files) {
+    let failed = 0;
+    showProgress(0, files.length);
+
+    for (let index = 0; index < files.length; index++) {
+        const file = files[index];
         try {
-            const blob = await normalizeImage(file);
-            const record = await storeImageRecord(blob, file.name);
+            const record = await createRecord(file, folderId);
             library.images.push(record);
-            added++;
+            added += 1;
         } catch (error) {
             console.error('[image-deck] add image failed', error);
-            toast(`有一张图片没加上：${shortError(error)}`);
+            failed += 1;
         }
+
+        if ((index + 1) % 8 === 0 || index === files.length - 1) {
+            await persistLibrary();
+        }
+        showProgress(index + 1, files.length);
+        await nextFrame();
     }
-    if (added) {
-        await persistLibrary();
-        render();
+
+    await persistLibrary();
+    resetGrid();
+    renderFolders();
+    updateCount();
+
+    if (failed) {
+        toast(`已添加 ${added} 张，${failed} 张失败`);
+    } else {
         toast(`已添加 ${added} 张图片`);
     }
 }
+
+async function createRecord(file, folderId) {
+    const mime = file.type || 'image/png';
+    const id = makeId();
+    let key = null;
+    let dataUrl = null;
+
+    if (store) {
+        key = `${nextKey()}.${extFromMime(mime)}`;
+        await store.setBlob({ namespace: NS, key, data: file });
+    } else {
+        dataUrl = await blobToDataUrl(file);
+    }
+
+    return {
+        id,
+        folderId,
+        key,
+        dataUrl,
+        thumbKey: null,
+        thumbDataUrl: null,
+        thumbFailed: false,
+        mime,
+        name: String(file.name || '图片').slice(0, 80),
+        createdAt: Date.now(),
+    };
+}
+
+function showProgress(done, total) {
+    if (!els.toast) {
+        return;
+    }
+    els.toast.hidden = false;
+    els.toast.classList.add('is-visible');
+    els.toast.textContent = `正在添加 ${done}/${total}…`;
+    window.clearTimeout(toastTimer);
+}
+
+function nextFrame() {
+    return new Promise(resolve => {
+        if (typeof window.requestAnimationFrame === 'function') {
+            window.requestAnimationFrame(() => resolve());
+        } else {
+            window.setTimeout(resolve, 16);
+        }
+    });
+}
+
+/* ------------------------------------------------------------------ *
+ * Delete
+ * ------------------------------------------------------------------ */
 
 async function deleteImageConfirmed(image) {
     const confirmed = await confirmDialog('删除这张图片？这个操作不能撤销。');
     if (!confirmed) {
         return;
     }
-    await deleteImage(image);
+    if (store) {
+        if (image.key) {
+            try {
+                await store.deleteBlob({ namespace: NS, key: image.key });
+                originalUrlCache.delete(image.key);
+            } catch (error) {
+                console.warn('[image-deck] blob delete failed', error);
+            }
+        }
+        if (image.thumbKey) {
+            try {
+                await store.deleteBlob({ namespace: NS, key: image.thumbKey });
+                thumbUrlCache.delete(image.thumbKey);
+            } catch (error) {
+                console.warn('[image-deck] thumb delete failed', error);
+            }
+        }
+    }
+    library.images = library.images.filter(item => item.id !== image.id);
+    if (armedId === image.id) {
+        armedId = null;
+        writeArmedId(null);
+    }
+    await persistLibrary();
+    render();
     toast('图片已删除');
+}
+
+/* ------------------------------------------------------------------ *
+ * Upload — resize only when sending a huge file
+ * ------------------------------------------------------------------ */
+
+async function uploadImage(image) {
+    const cacheKey = image.key || image.id;
+    if (uploadCache.has(cacheKey)) {
+        return uploadCache.get(cacheKey);
+    }
+    let blob = await imageBlob(image);
+    if (!blob) {
+        throw new Error('图片读取失败');
+    }
+    if (blob.size > UPLOAD_MAX_BYTES) {
+        const smaller = await resizeBlob(blob, UPLOAD_MAX_EDGE, 0.85);
+        if (smaller) {
+            blob = smaller;
+        }
+    }
+    const response = await fetch('/api/images/upload', {
+        method: 'POST',
+        headers: ctx?.getRequestHeaders
+            ? ctx.getRequestHeaders()
+            : { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            image: await blobToBase64(blob),
+            format: extFromMime(blob.type),
+            ch_name: 'image-deck',
+            filename: `img_${image.id}`,
+        }),
+    });
+    if (!response.ok) {
+        throw new Error(`上传图片失败（HTTP ${response.status}）`);
+    }
+    const data = await response.json().catch(() => null);
+    if (!data?.path) {
+        throw new Error('上传图片失败（没有返回路径）');
+    }
+    uploadCache.set(cacheKey, data.path);
+    return data.path;
 }
 
 /* ------------------------------------------------------------------ *

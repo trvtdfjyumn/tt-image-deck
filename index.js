@@ -16,6 +16,8 @@ const THUMB_QUALITY = 0.76;
 const UPLOAD_MAX_EDGE = 1600;
 const UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
 const THUMB_CONCURRENCY = 2;
+const ZOOM_LEVELS = [0.8, 1.0, 1.2, 1.6];
+const ZOOM_COLUMNS = [4, 3, 2, 1];
 
 let ctx = null;
 let store = null;
@@ -611,6 +613,8 @@ function buildPanel() {
         root,
         folders: root.querySelector('#imgdeck-folders'),
         zoomLabel: root.querySelector('#imgdeck-zoom-label'),
+        zoomIn: root.querySelector('[data-act="zoom-in"]'),
+        zoomOut: root.querySelector('[data-act="zoom-out"]'),
         grid: root.querySelector('#imgdeck-grid'),
         empty: root.querySelector('#imgdeck-empty'),
         armed: root.querySelector('#imgdeck-armed'),
@@ -655,9 +659,9 @@ function onPanelClick(event) {
         } else if (action === 'unarm') {
             clearArmed();
         } else if (action === 'zoom-in') {
-            setZoom((library.zoom || 1.2) + 0.2);
+            setZoom(1);
         } else if (action === 'zoom-out') {
-            setZoom((library.zoom || 1.2) - 0.2);
+            setZoom(-1);
         } else if (action === 'delete-image') {
             const image = library.images.find(item => item.id === actionEl.dataset.id);
             if (image) {
@@ -699,28 +703,49 @@ function onPanelClick(event) {
     }
 }
 
+function zoomIndex(value) {
+    const number = Number(value) || 1.2;
+    let best = 0;
+    let distance = Infinity;
+    ZOOM_LEVELS.forEach((level, index) => {
+        const current = Math.abs(level - number);
+        if (current < distance) {
+            distance = current;
+            best = index;
+        }
+    });
+    return best;
+}
+
 function setZoom(next) {
-    const zoom = Math.min(1.8, Math.max(0.8, Math.round(Number(next) * 10) / 10));
+    const current = zoomIndex(library.zoom);
+    const index = Math.max(0, Math.min(ZOOM_LEVELS.length - 1, current + Number(next)));
+    const zoom = ZOOM_LEVELS[index];
     if (zoom === library.zoom) {
         return;
     }
     library.zoom = zoom;
     schedulePersist();
     applyZoom();
+    toast(`缩略图 ${Math.round(zoom * 100)}%`);
 }
 
 function applyZoom() {
     if (!els.grid) {
         return;
     }
-    const zoom = Math.min(1.8, Math.max(0.8, Number(library.zoom) || 1.2));
-    const width = els.grid.clientWidth || 500;
-    const gap = 8;
-    const target = 150 * zoom;
-    const columns = Math.max(2, Math.min(6, Math.floor((width + gap) / (target + gap))));
+    const index = zoomIndex(library.zoom);
+    const zoom = ZOOM_LEVELS[index];
+    const columns = ZOOM_COLUMNS[index];
     els.grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
     if (els.zoomLabel) {
         els.zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    }
+    if (els.zoomIn) {
+        els.zoomIn.disabled = index >= ZOOM_LEVELS.length - 1;
+    }
+    if (els.zoomOut) {
+        els.zoomOut.disabled = index <= 0;
     }
 }
 

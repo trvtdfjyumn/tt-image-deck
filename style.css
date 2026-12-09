@@ -160,6 +160,11 @@
     background: rgba(255, 255, 255, 0.16);
 }
 
+.imgdeck-zoom-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+}
+
 .imgdeck-zoom-label {
     min-width: 34px;
     text-align: center;

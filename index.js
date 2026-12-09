@@ -192,10 +192,16 @@ function normalizeLibrary(raw) {
     }
 
     const current = raw?.currentFolderId;
+    let zoom = Number(raw?.zoom);
+    if (!Number.isFinite(zoom)) {
+        zoom = 1.2;
+    }
+    zoom = Math.min(1.8, Math.max(0.8, zoom));
     return {
         folders,
         images,
         currentFolderId: folders.some(folder => folder.id === current) ? current : folders[0].id,
+        zoom,
     };
 }
 
@@ -574,7 +580,14 @@ function buildPanel() {
         </div>
     </header>
 
-    <div class="imgdeck-folders" id="imgdeck-folders"></div>
+    <div class="imgdeck-folder-bar">
+        <div class="imgdeck-folders" id="imgdeck-folders"></div>
+        <div class="imgdeck-zoom">
+            <button type="button" class="imgdeck-zoom-btn" data-act="zoom-out" title="缩小缩略图" aria-label="缩小缩略图">−</button>
+            <span class="imgdeck-zoom-label" id="imgdeck-zoom-label">120%</span>
+            <button type="button" class="imgdeck-zoom-btn" data-act="zoom-in" title="放大缩略图" aria-label="放大缩略图">+</button>
+        </div>
+    </div>
 
     <div class="imgdeck-armed" id="imgdeck-armed" hidden>
         <span><i class="fa-solid fa-image"></i> 下一条消息会带上这张图</span>
@@ -597,6 +610,7 @@ function buildPanel() {
     els = {
         root,
         folders: root.querySelector('#imgdeck-folders'),
+        zoomLabel: root.querySelector('#imgdeck-zoom-label'),
         grid: root.querySelector('#imgdeck-grid'),
         empty: root.querySelector('#imgdeck-empty'),
         armed: root.querySelector('#imgdeck-armed'),
@@ -617,6 +631,12 @@ function buildPanel() {
             closePanel();
         }
     });
+
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+        window.clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(applyZoom, 150);
+    });
 }
 
 function onPanelClick(event) {
@@ -634,6 +654,10 @@ function onPanelClick(event) {
             renderFolders();
         } else if (action === 'unarm') {
             clearArmed();
+        } else if (action === 'zoom-in') {
+            setZoom((library.zoom || 1.2) + 0.2);
+        } else if (action === 'zoom-out') {
+            setZoom((library.zoom || 1.2) - 0.2);
         } else if (action === 'delete-image') {
             const image = library.images.find(item => item.id === actionEl.dataset.id);
             if (image) {
@@ -675,6 +699,31 @@ function onPanelClick(event) {
     }
 }
 
+function setZoom(next) {
+    const zoom = Math.min(1.8, Math.max(0.8, Math.round(Number(next) * 10) / 10));
+    if (zoom === library.zoom) {
+        return;
+    }
+    library.zoom = zoom;
+    schedulePersist();
+    applyZoom();
+}
+
+function applyZoom() {
+    if (!els.grid) {
+        return;
+    }
+    const zoom = Math.min(1.8, Math.max(0.8, Number(library.zoom) || 1.2));
+    const width = els.grid.clientWidth || 500;
+    const gap = 8;
+    const target = 150 * zoom;
+    const columns = Math.max(2, Math.min(6, Math.floor((width + gap) / (target + gap))));
+    els.grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+    if (els.zoomLabel) {
+        els.zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    }
+}
+
 function openPanel() {
     if (!els.root) {
         return;
@@ -682,7 +731,10 @@ function openPanel() {
     els.root.hidden = false;
     setFabVisible(false);
     render();
-    window.requestAnimationFrame(() => els.root.classList.add('is-open'));
+    window.requestAnimationFrame(() => {
+        els.root.classList.add('is-open');
+        applyZoom();
+    });
 }
 
 function closePanel() {
@@ -706,6 +758,7 @@ function render() {
     resetGrid();
     renderArmed();
     updateCount();
+    applyZoom();
 }
 
 function updateCount() {

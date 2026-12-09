@@ -194,6 +194,7 @@ function normalizeLibrary(raw) {
     }
 
     const current = raw?.currentFolderId;
+    const layout = raw?.layout === 'grid' ? 'grid' : 'ten';
     let zoom = Number(raw?.zoom);
     if (!Number.isFinite(zoom)) {
         zoom = 1.2;
@@ -204,6 +205,7 @@ function normalizeLibrary(raw) {
         images,
         currentFolderId: folders.some(folder => folder.id === current) ? current : folders[0].id,
         zoom,
+        layout,
     };
 }
 
@@ -585,9 +587,12 @@ function buildPanel() {
     <div class="imgdeck-folder-bar">
         <div class="imgdeck-folders" id="imgdeck-folders"></div>
         <div class="imgdeck-zoom">
-            <button type="button" class="imgdeck-zoom-btn" data-act="zoom-out" title="缩小缩略图" aria-label="缩小缩略图">−</button>
-            <span class="imgdeck-zoom-label" id="imgdeck-zoom-label">120%</span>
-            <button type="button" class="imgdeck-zoom-btn" data-act="zoom-in" title="放大缩略图" aria-label="放大缩略图">+</button>
+            <button type="button" class="imgdeck-zoom-btn" data-act="toggle-layout" id="imgdeck-layout-btn" title="切换 10 列 / 大图网格" aria-label="切换布局"><i class="fa-solid fa-grip"></i></button>
+            <span class="imgdeck-zoom-controls" id="imgdeck-zoom-controls">
+                <button type="button" class="imgdeck-zoom-btn" data-act="zoom-out" title="缩小缩略图" aria-label="缩小缩略图">−</button>
+                <span class="imgdeck-zoom-label" id="imgdeck-zoom-label">120%</span>
+                <button type="button" class="imgdeck-zoom-btn" data-act="zoom-in" title="放大缩略图" aria-label="放大缩略图">+</button>
+            </span>
         </div>
     </div>
 
@@ -615,6 +620,8 @@ function buildPanel() {
         zoomLabel: root.querySelector('#imgdeck-zoom-label'),
         zoomIn: root.querySelector('[data-act="zoom-in"]'),
         zoomOut: root.querySelector('[data-act="zoom-out"]'),
+        zoomControls: root.querySelector('#imgdeck-zoom-controls'),
+        layoutBtn: root.querySelector('#imgdeck-layout-btn'),
         grid: root.querySelector('#imgdeck-grid'),
         empty: root.querySelector('#imgdeck-empty'),
         armed: root.querySelector('#imgdeck-armed'),
@@ -662,6 +669,8 @@ function onPanelClick(event) {
             setZoom(1);
         } else if (action === 'zoom-out') {
             setZoom(-1);
+        } else if (action === 'toggle-layout') {
+            toggleLayout();
         } else if (action === 'delete-image') {
             const image = library.images.find(item => item.id === actionEl.dataset.id);
             if (image) {
@@ -717,6 +726,13 @@ function zoomIndex(value) {
     return best;
 }
 
+function toggleLayout() {
+    library.layout = library.layout === 'grid' ? 'ten' : 'grid';
+    schedulePersist();
+    applyZoom();
+    toast(library.layout === 'ten' ? '已切换：每排 10 个' : '已切换：大图网格');
+}
+
 function setZoom(next) {
     const current = zoomIndex(library.zoom);
     const index = Math.max(0, Math.min(ZOOM_LEVELS.length - 1, current + Number(next)));
@@ -734,10 +750,29 @@ function applyZoom() {
     if (!els.grid) {
         return;
     }
+    const ten = library.layout !== 'grid';
+    els.grid.classList.toggle('is-ten', ten);
+    if (els.zoomControls) {
+        els.zoomControls.style.display = ten ? 'none' : '';
+    }
+    if (els.layoutBtn) {
+        els.layoutBtn.title = ten ? '切换到大图网格' : '切换到每排 10 个';
+        els.layoutBtn.innerHTML = ten
+            ? '<i class="fa-solid fa-table-cells"></i>'
+            : '<i class="fa-solid fa-grip"></i>';
+    }
+
+    if (ten) {
+        els.grid.style.gridTemplateColumns = '';
+        els.grid.style.gap = '';
+        return;
+    }
+
     const index = zoomIndex(library.zoom);
     const zoom = ZOOM_LEVELS[index];
     const columns = ZOOM_COLUMNS[index];
     els.grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+    els.grid.style.gap = '';
     if (els.zoomLabel) {
         els.zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
     }

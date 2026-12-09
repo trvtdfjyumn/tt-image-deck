@@ -183,7 +183,6 @@
 }
 
 .imgdeck-grid.is-ten {
-    grid-template-columns: repeat(10, minmax(0, 1fr));
     gap: 4px;
 }
 
@@ -282,6 +281,7 @@
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
+    touch-action: pan-y;
     overscroll-behavior: contain;
     padding: 12px 14px 16px;
     display: grid;
@@ -514,6 +514,11 @@
     .imgdeck-root {
         padding: 0;
         align-items: stretch;
+    }
+
+    .imgdeck-root.is-ten .imgdeck-panel {
+        width: 100vw;
+        border-radius: 0;
     }
 
     .imgdeck-panel {

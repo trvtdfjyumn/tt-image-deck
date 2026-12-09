@@ -16,8 +16,10 @@ const THUMB_QUALITY = 0.76;
 const UPLOAD_MAX_EDGE = 1600;
 const UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
 const THUMB_CONCURRENCY = 2;
-const ZOOM_LEVELS = [0.8, 1.0, 1.2, 1.6];
-const ZOOM_COLUMNS = [4, 3, 2, 1];
+const STRIP_MIN = 4;
+const STRIP_MAX = 16;
+const GRID_MIN = 1;
+const GRID_MAX = 6;
 
 let ctx = null;
 let store = null;
@@ -195,17 +197,15 @@ function normalizeLibrary(raw) {
 
     const current = raw?.currentFolderId;
     const layout = raw?.layout === 'grid' ? 'grid' : 'ten';
-    let zoom = Number(raw?.zoom);
-    if (!Number.isFinite(zoom)) {
-        zoom = 1.2;
-    }
-    zoom = Math.min(1.8, Math.max(0.8, zoom));
+    const stripColumns = Math.min(STRIP_MAX, Math.max(STRIP_MIN, Math.round(Number(raw?.stripColumns) || 10)));
+    const gridColumns = Math.min(GRID_MAX, Math.max(GRID_MIN, Math.round(Number(raw?.gridColumns) || 2)));
     return {
         folders,
         images,
         currentFolderId: folders.some(folder => folder.id === current) ? current : folders[0].id,
-        zoom,
         layout,
+        stripColumns,
+        gridColumns,
     };
 }
 
@@ -590,7 +590,7 @@ function buildPanel() {
             <button type="button" class="imgdeck-zoom-btn" data-act="toggle-layout" id="imgdeck-layout-btn" title="切换 10 列 / 大图网格" aria-label="切换布局"><i class="fa-solid fa-grip"></i></button>
             <span class="imgdeck-zoom-controls" id="imgdeck-zoom-controls">
                 <button type="button" class="imgdeck-zoom-btn" data-act="zoom-out" title="缩小缩略图" aria-label="缩小缩略图">−</button>
-                <span class="imgdeck-zoom-label" id="imgdeck-zoom-label">120%</span>
+                <span class="imgdeck-zoom-label" id="imgdeck-zoom-label">10列</span>
                 <button type="button" class="imgdeck-zoom-btn" data-act="zoom-in" title="放大缩略图" aria-label="放大缩略图">+</button>
             </span>
         </div>
@@ -636,6 +636,10 @@ function buildPanel() {
     els.sentinel.addEventListener('click', loadMoreTiles);
 
     root.addEventListener('click', onPanelClick);
+    els.grid.addEventListener('touchstart', onGridTouchStart, { passive: true });
+    els.grid.addEventListener('touchmove', onGridTouchMove, { passive: false });
+    els.grid.addEventListener('touchend', onGridTouchEnd);
+    els.grid.addEventListener('touchcancel', onGridTouchEnd);
     els.fileInput.addEventListener('change', onFilesPicked);
     document.addEventListener('keydown', event => {
         if (event.key === 'Escape' && els.root && !els.root.hidden) {
@@ -651,6 +655,9 @@ function buildPanel() {
 }
 
 function onPanelClick(event) {
+    if (Date.now() < pinchBlockClickUntil) {
+        return;
+    }
     const actionEl = event.target.closest('[data-act]');
     if (actionEl) {
         const action = actionEl.dataset.act;
@@ -666,9 +673,9 @@ function onPanelClick(event) {
         } else if (action === 'unarm') {
             clearArmed();
         } else if (action === 'zoom-in') {
-            setZoom(1);
+            setColumns(1);
         } else if (action === 'zoom-out') {
-            setZoom(-1);
+            setColumns(-1);
         } else if (action === 'toggle-layout') {
             toggleLayout();
         } else if (action === 'delete-image') {
@@ -712,38 +719,46 @@ function onPanelClick(event) {
     }
 }
 
-function zoomIndex(value) {
-    const number = Number(value) || 1.2;
-    let best = 0;
-    let distance = Infinity;
-    ZOOM_LEVELS.forEach((level, index) => {
-        const current = Math.abs(level - number);
-        if (current < distance) {
-            distance = current;
-            best = index;
+function currentColumns() {
+    return library.layout === 'grid' ? library.gridColumns : library.stripColumns;
+}
+
+function columnLimits() {
+    return library.layout === 'grid'
+        ? { min: GRID_MIN, max: GRID_MAX }
+        : { min: STRIP_MIN, max: STRIP_MAX };
+}
+
+function setColumnCount(value, persist = true) {
+    const { min, max } = columnLimits();
+    const columns = Math.min(max, Math.max(min, Math.round(Number(value) || min)));
+    if (library.layout === 'grid') {
+        if (library.gridColumns === columns) {
+            return;
         }
-    });
-    return best;
+        library.gridColumns = columns;
+    } else {
+        if (library.stripColumns === columns) {
+            return;
+        }
+        library.stripColumns = columns;
+    }
+    if (persist) {
+        schedulePersist();
+    }
+    applyZoom();
+}
+
+function setColumns(delta) {
+    setColumnCount(currentColumns() + Number(delta));
+    toast(`每排 ${currentColumns()} 个`);
 }
 
 function toggleLayout() {
     library.layout = library.layout === 'grid' ? 'ten' : 'grid';
     schedulePersist();
     applyZoom();
-    toast(library.layout === 'ten' ? '已切换：每排 10 个' : '已切换：大图网格');
-}
-
-function setZoom(next) {
-    const current = zoomIndex(library.zoom);
-    const index = Math.max(0, Math.min(ZOOM_LEVELS.length - 1, current + Number(next)));
-    const zoom = ZOOM_LEVELS[index];
-    if (zoom === library.zoom) {
-        return;
-    }
-    library.zoom = zoom;
-    schedulePersist();
-    applyZoom();
-    toast(`缩略图 ${Math.round(zoom * 100)}%`);
+    toast(library.layout === 'ten' ? '已切换：每排小图' : '已切换：大图网格');
 }
 
 function applyZoom() {
@@ -751,36 +766,68 @@ function applyZoom() {
         return;
     }
     const ten = library.layout !== 'grid';
+    const columns = currentColumns();
+    const { min, max } = columnLimits();
+
+    els.root.classList.toggle('is-ten', ten);
     els.grid.classList.toggle('is-ten', ten);
-    if (els.zoomControls) {
-        els.zoomControls.style.display = ten ? 'none' : '';
+    els.grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+
+    if (els.zoomLabel) {
+        els.zoomLabel.textContent = `${columns}列`;
+    }
+    if (els.zoomIn) {
+        els.zoomIn.disabled = columns >= max;
+    }
+    if (els.zoomOut) {
+        els.zoomOut.disabled = columns <= min;
     }
     if (els.layoutBtn) {
-        els.layoutBtn.title = ten ? '切换到大图网格' : '切换到每排 10 个';
+        els.layoutBtn.title = ten ? '切换到大图网格' : '切换到每排小图';
         els.layoutBtn.innerHTML = ten
             ? '<i class="fa-solid fa-table-cells"></i>'
             : '<i class="fa-solid fa-grip"></i>';
     }
+}
 
-    if (ten) {
-        els.grid.style.gridTemplateColumns = '';
-        els.grid.style.gap = '';
+/* pinch to change the number of columns */
+let pinchState = null;
+let pinchBlockClickUntil = 0;
+
+function touchDistance(a, b) {
+    return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
+}
+
+function onGridTouchStart(event) {
+    if (event.touches.length !== 2) {
         return;
     }
+    pinchState = {
+        distance: touchDistance(event.touches[0], event.touches[1]),
+        base: currentColumns(),
+    };
+    pinchBlockClickUntil = Date.now() + 400;
+}
 
-    const index = zoomIndex(library.zoom);
-    const zoom = ZOOM_LEVELS[index];
-    const columns = ZOOM_COLUMNS[index];
-    els.grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
-    els.grid.style.gap = '';
-    if (els.zoomLabel) {
-        els.zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+function onGridTouchMove(event) {
+    if (!pinchState || event.touches.length !== 2) {
+        return;
     }
-    if (els.zoomIn) {
-        els.zoomIn.disabled = index >= ZOOM_LEVELS.length - 1;
+    if (event.cancelable) {
+        event.preventDefault();
     }
-    if (els.zoomOut) {
-        els.zoomOut.disabled = index <= 0;
+    const distance = touchDistance(event.touches[0], event.touches[1]);
+    setColumnCount(pinchState.base * (distance / pinchState.distance), false);
+    pinchBlockClickUntil = Date.now() + 400;
+}
+
+function onGridTouchEnd(event) {
+    if (event.touches.length >= 2) {
+        return;
+    }
+    if (pinchState) {
+        pinchState = null;
+        schedulePersist();
     }
 }
 

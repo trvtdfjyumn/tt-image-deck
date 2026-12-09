@@ -22,6 +22,7 @@ let store = null;
 let library = { folders: [], images: [], currentFolderId: DEFAULT_FOLDER_ID };
 let folderEditing = false;
 let armedId = null;
+let liftedId = null;
 let els = {};
 let toastTimer = null;
 let imageSalt = 0;
@@ -245,11 +246,12 @@ function writeArmedId(id) {
 
 function syncArmed() {
     armedId = readArmedId();
+    liftedId = null;
     if (armedId && !library.images.some(image => image.id === armedId)) {
         armedId = null;
         writeArmedId(null);
     }
-    updateArmedUI();
+    updateSelectionUI();
 }
 
 function armImage(image) {
@@ -257,10 +259,11 @@ function armImage(image) {
         toast('先打开一个聊天，再选图片');
         return;
     }
+    liftedId = null;
     armedId = image.id;
     writeArmedId(image.id);
-    updateArmedUI();
-    toast('已选中：下一条消息会带上这张图');
+    updateSelectionUI();
+    toast('已设为待发：下一条消息会带上这张图');
 }
 
 function clearArmed(silent = false) {
@@ -269,9 +272,50 @@ function clearArmed(silent = false) {
     }
     armedId = null;
     writeArmedId(null);
-    updateArmedUI();
+    updateSelectionUI();
     if (!silent) {
         toast('已取消带图');
+    }
+}
+
+function toggleImageState(image) {
+    if (armedId === image.id) {
+        armedId = null;
+        liftedId = null;
+        writeArmedId(null);
+        updateSelectionUI();
+        toast('已取消待发');
+        return;
+    }
+
+    if (liftedId === image.id) {
+        armImage(image);
+        return;
+    }
+
+    if (armedId && armedId !== image.id) {
+        armedId = null;
+        writeArmedId(null);
+    }
+    liftedId = image.id;
+    updateSelectionUI();
+    toast('已抽上来：再点一次设为待发');
+}
+
+function putBackImage(image) {
+    let changed = false;
+    if (armedId === image.id) {
+        armedId = null;
+        writeArmedId(null);
+        changed = true;
+    }
+    if (liftedId === image.id) {
+        liftedId = null;
+        changed = true;
+    }
+    if (changed) {
+        updateSelectionUI();
+        toast('已放回去');
     }
 }
 
@@ -593,7 +637,11 @@ function onPanelClick(event) {
         } else if (action === 'delete-image') {
             const image = library.images.find(item => item.id === actionEl.dataset.id);
             if (image) {
-                deleteImageConfirmed(image);
+                if (armedId === image.id || liftedId === image.id) {
+                    putBackImage(image);
+                } else {
+                    deleteImageConfirmed(image);
+                }
             }
         } else if (action === 'delete-folder') {
             const folderId = actionEl.dataset.id;
@@ -622,11 +670,7 @@ function onPanelClick(event) {
     if (tile) {
         const image = library.images.find(item => item.id === tile.dataset.imageId);
         if (image) {
-            if (armedId === image.id) {
-                clearArmed();
-            } else {
-                armImage(image);
-            }
+            toggleImageState(image);
         }
     }
 }
@@ -754,9 +798,11 @@ function loadMoreTiles() {
 function appendTile(image) {
     const tile = document.createElement('button');
     tile.type = 'button';
-    tile.className = `imgdeck-tile${armedId === image.id ? ' is-armed' : ''}`;
+    const armed = armedId === image.id;
+    const lifted = liftedId === image.id;
+    tile.className = `imgdeck-tile${armed ? ' is-armed' : ''}${lifted ? ' is-lifted' : ''}`;
     tile.dataset.imageId = image.id;
-    tile.title = armedId === image.id ? '已选中，下一条消息带图' : '选中这张图';
+    tile.title = armed ? '待发：下一条消息带图' : (lifted ? '已抽上来：再点一次设为待发' : '点一下抽上来');
 
     const img = new Image();
     img.alt = image.name || '';
@@ -764,8 +810,11 @@ function appendTile(image) {
     img.decoding = 'async';
     tile.appendChild(img);
 
-    if (armedId === image.id) {
+    if (armed) {
         tile.appendChild(makeCheck());
+    }
+    if (lifted) {
+        tile.appendChild(makeLiftBadge());
     }
 
     const remove = document.createElement('span');
@@ -784,8 +833,15 @@ function appendTile(image) {
 function makeCheck() {
     const check = document.createElement('span');
     check.className = 'imgdeck-tile-check';
-    check.innerHTML = '<i class="fa-solid fa-check"></i>';
+    check.innerHTML = '<i class="fa-solid fa-paper-plane"></i>';
     return check;
+}
+
+function makeLiftBadge() {
+    const badge = document.createElement('span');
+    badge.className = 'imgdeck-tile-lift';
+    badge.innerHTML = '<i class="fa-solid fa-arrow-up"></i>';
+    return badge;
 }
 
 async function fillThumb(img, image) {
@@ -809,19 +865,31 @@ async function fillThumb(img, image) {
     enqueueThumb(image);
 }
 
-function updateArmedUI() {
+function updateSelectionUI() {
     if (!els.grid) {
         return;
     }
     for (const tile of els.grid.querySelectorAll('.imgdeck-tile')) {
         const isArmed = tile.dataset.imageId === armedId;
+        const isLifted = tile.dataset.imageId === liftedId;
         tile.classList.toggle('is-armed', isArmed);
-        tile.title = isArmed ? '已选中，下一条消息带图' : '选中这张图';
-        const existing = tile.querySelector('.imgdeck-tile-check');
-        if (isArmed && !existing) {
+        tile.classList.toggle('is-lifted', isLifted);
+        tile.title = isArmed
+            ? '待发：下一条消息带图'
+            : (isLifted ? '已抽上来：再点一次设为待发' : '点一下抽上来');
+
+        const existingCheck = tile.querySelector('.imgdeck-tile-check');
+        if (isArmed && !existingCheck) {
             tile.appendChild(makeCheck());
-        } else if (!isArmed && existing) {
-            existing.remove();
+        } else if (!isArmed && existingCheck) {
+            existingCheck.remove();
+        }
+
+        const existingLift = tile.querySelector('.imgdeck-tile-lift');
+        if (isLifted && !existingLift) {
+            tile.appendChild(makeLiftBadge());
+        } else if (!isLifted && existingLift) {
+            existingLift.remove();
         }
     }
     renderArmed();
@@ -866,6 +934,7 @@ function mountFloatingButton() {
  * ------------------------------------------------------------------ */
 
 function selectFolder(folderId) {
+    liftedId = null;
     library.currentFolderId = folderId;
     persistLibrary().catch(error => console.warn('[image-deck] save failed', error));
     render();

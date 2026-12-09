@@ -27,7 +27,7 @@ let ctx = null;
 let store = null;
 let library = { folders: [], images: [], currentFolderId: DEFAULT_FOLDER_ID };
 let folderEditing = false;
-let armedId = null;
+let armedIds = [];
 let liftedId = null;
 let els = {};
 let toastTimer = null;
@@ -229,15 +229,22 @@ function schedulePersist() {
  * Armed image — lives in the chat metadata
  * ------------------------------------------------------------------ */
 
-function readArmedId() {
+function readArmedIds() {
     try {
-        return ctx?.chatMetadata?.extensions?.[NS]?.armedImageId || null;
+        const extension = ctx?.chatMetadata?.extensions?.[NS];
+        if (Array.isArray(extension?.armedImageIds)) {
+            return extension.armedImageIds.filter(id => typeof id === 'string');
+        }
+        if (typeof extension?.armedImageId === 'string' && extension.armedImageId) {
+            return [extension.armedImageId];
+        }
+        return [];
     } catch {
-        return null;
+        return [];
     }
 }
 
-function writeArmedId(id) {
+function writeArmedIds(ids) {
     const metadata = ctx?.chatMetadata;
     if (!metadata) {
         return;
@@ -248,77 +255,80 @@ function writeArmedId(id) {
     const current = metadata.extensions[NS] && typeof metadata.extensions[NS] === 'object'
         ? metadata.extensions[NS]
         : {};
-    metadata.extensions[NS] = { ...current, armedImageId: id || null };
+    metadata.extensions[NS] = {
+        ...current,
+        armedImageIds: Array.isArray(ids) ? ids : [],
+        armedImageId: null,
+    };
     try {
         (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
     } catch (error) {
-        console.warn('[image-deck] saving armed image failed', error);
+        console.warn('[image-deck] saving armed images failed', error);
     }
+}
+
+function isArmed(id) {
+    return armedIds.includes(id);
 }
 
 function syncArmed() {
-    armedId = readArmedId();
+    const known = new Set(library.images.map(image => image.id));
+    armedIds = readArmedIds().filter(id => known.has(id));
     liftedId = null;
-    if (armedId && !library.images.some(image => image.id === armedId)) {
-        armedId = null;
-        writeArmedId(null);
-    }
+    writeArmedIds(armedIds);
     updateSelectionUI();
 }
 
-function armImage(image) {
+function addArmed(image) {
     if (!ctx?.getCurrentChatId?.()) {
         toast('先打开一个聊天，再选图片');
         return;
     }
+    if (!isArmed(image.id)) {
+        armedIds.push(image.id);
+    }
     liftedId = null;
-    armedId = image.id;
-    writeArmedId(image.id);
+    writeArmedIds(armedIds);
     updateSelectionUI();
-    toast('已设为待发：下一条消息会带上这张图');
+    toast(`已加入待发（${armedIds.length} 张）`);
 }
 
 function clearArmed(silent = false) {
-    if (!armedId) {
+    if (!armedIds.length) {
         return;
     }
-    armedId = null;
-    writeArmedId(null);
+    armedIds = [];
+    writeArmedIds(armedIds);
     updateSelectionUI();
     if (!silent) {
-        toast('已取消带图');
+        toast('已取消全部待发');
     }
 }
 
 function toggleImageState(image) {
-    if (armedId === image.id) {
-        armedId = null;
-        liftedId = null;
-        writeArmedId(null);
+    if (isArmed(image.id)) {
+        armedIds = armedIds.filter(id => id !== image.id);
+        writeArmedIds(armedIds);
         updateSelectionUI();
-        toast('已取消待发');
+        toast(`已移出待发（还剩 ${armedIds.length} 张）`);
         return;
     }
 
     if (liftedId === image.id) {
-        armImage(image);
+        addArmed(image);
         return;
     }
 
-    if (armedId && armedId !== image.id) {
-        armedId = null;
-        writeArmedId(null);
-    }
     liftedId = image.id;
     updateSelectionUI();
-    toast('已抽上来：再点一次设为待发');
+    toast('已抽上来：再点一次加入待发');
 }
 
 function putBackImage(image) {
     let changed = false;
-    if (armedId === image.id) {
-        armedId = null;
-        writeArmedId(null);
+    if (isArmed(image.id)) {
+        armedIds = armedIds.filter(id => id !== image.id);
+        writeArmedIds(armedIds);
         changed = true;
     }
     if (liftedId === image.id) {
@@ -599,7 +609,7 @@ function buildPanel() {
     </div>
 
     <div class="imgdeck-armed" id="imgdeck-armed" hidden>
-        <span><i class="fa-solid fa-image"></i> 下一条消息会带上这张图</span>
+        <span><i class="fa-solid fa-image"></i> <b id="imgdeck-armed-text">下一条消息会带上这张图</b></span>
         <button type="button" class="imgdeck-btn imgdeck-btn-ghost" data-act="unarm">取消</button>
     </div>
 
@@ -627,6 +637,7 @@ function buildPanel() {
         grid: root.querySelector('#imgdeck-grid'),
         empty: root.querySelector('#imgdeck-empty'),
         armed: root.querySelector('#imgdeck-armed'),
+        armedText: root.querySelector('#imgdeck-armed-text'),
         count: root.querySelector('#imgdeck-count'),
         toast: root.querySelector('#imgdeck-toast'),
         fileInput: root.querySelector('#imgdeck-file-input'),
@@ -683,7 +694,7 @@ function onPanelClick(event) {
         } else if (action === 'delete-image') {
             const image = library.images.find(item => item.id === actionEl.dataset.id);
             if (image) {
-                if (armedId === image.id || liftedId === image.id) {
+                if (isArmed(image.id) || liftedId === image.id) {
                     putBackImage(image);
                 } else {
                     deleteImageConfirmed(image);
@@ -982,7 +993,7 @@ function loadMoreTiles() {
 function appendTile(image) {
     const tile = document.createElement('button');
     tile.type = 'button';
-    const armed = armedId === image.id;
+    const armed = isArmed(image.id);
     const lifted = liftedId === image.id;
     tile.className = `imgdeck-tile${armed ? ' is-armed' : ''}${lifted ? ' is-lifted' : ''}`;
     tile.dataset.imageId = image.id;
@@ -1054,18 +1065,18 @@ function updateSelectionUI() {
         return;
     }
     for (const tile of els.grid.querySelectorAll('.imgdeck-tile')) {
-        const isArmed = tile.dataset.imageId === armedId;
+        const armedNow = isArmed(tile.dataset.imageId);
         const isLifted = tile.dataset.imageId === liftedId;
-        tile.classList.toggle('is-armed', isArmed);
+        tile.classList.toggle('is-armed', armedNow);
         tile.classList.toggle('is-lifted', isLifted);
-        tile.title = isArmed
+        tile.title = armedNow
             ? '待发：下一条消息带图'
             : (isLifted ? '已抽上来：再点一次设为待发' : '点一下抽上来');
 
         const existingCheck = tile.querySelector('.imgdeck-tile-check');
-        if (isArmed && !existingCheck) {
+        if (armedNow && !existingCheck) {
             tile.appendChild(makeCheck());
-        } else if (!isArmed && existingCheck) {
+        } else if (!armedNow && existingCheck) {
             existingCheck.remove();
         }
 
@@ -1080,8 +1091,13 @@ function updateSelectionUI() {
 }
 
 function renderArmed() {
-    const armed = armedId ? library.images.find(image => image.id === armedId) : null;
-    els.armed.hidden = !armed;
+    const count = armedIds.length;
+    els.armed.hidden = count === 0;
+    if (count && els.armedText) {
+        els.armedText.textContent = count === 1
+            ? '下一条消息会带上这张图'
+            : `下一条消息会带上这 ${count} 张图`;
+    }
 }
 
 function setFabVisible(visible) {
@@ -1290,9 +1306,9 @@ async function deleteImageConfirmed(image) {
         }
     }
     library.images = library.images.filter(item => item.id !== image.id);
-    if (armedId === image.id) {
-        armedId = null;
-        writeArmedId(null);
+    if (isArmed(image.id)) {
+        armedIds = armedIds.filter(id => id !== image.id);
+        writeArmedIds(armedIds);
     }
     await persistLibrary();
     render();
@@ -1346,12 +1362,17 @@ async function uploadImage(image) {
  * ------------------------------------------------------------------ */
 
 async function onMessageSent(messageId) {
-    const current = readArmedId();
-    if (!current || !ctx) {
+    if (!ctx) {
         return;
     }
-    const image = library.images.find(item => item.id === current);
-    if (!image) {
+    const ids = readArmedIds();
+    if (!ids.length) {
+        return;
+    }
+    const images = ids
+        .map(id => library.images.find(item => item.id === id))
+        .filter(Boolean);
+    if (!images.length) {
         clearArmed(true);
         return;
     }
@@ -1364,24 +1385,34 @@ async function onMessageSent(messageId) {
         return;
     }
 
-    try {
-        const url = await uploadImage(image);
+    const media = [];
+    let failed = 0;
+    for (const image of images) {
+        try {
+            const url = await uploadImage(image);
+            media.push({ url, type: 'image', title: image.name, source: 'upload' });
+        } catch (error) {
+            console.error('[image-deck] attaching image failed', error);
+            failed += 1;
+        }
+    }
+
+    if (media.length) {
         message.extra = message.extra || {};
-        const media = Array.isArray(message.extra.media) ? message.extra.media : [];
-        message.extra.media = [...media, { url, type: 'image', title: image.name, source: 'upload' }];
+        const existing = Array.isArray(message.extra.media) ? message.extra.media : [];
+        message.extra.media = [...existing, ...media];
         message.extra.inline_image = true;
         await ctx.saveChat?.();
         if (ctx.powerUserSettings?.media_inlining === false) {
-            toast('图片已随消息发出，但「媒体内联」关着，模型可能看不到');
+            toast(`已带上 ${media.length} 张图，但「媒体内联」关着，模型可能看不到`);
         } else {
-            toast('图片已随这条消息发给 AI');
+            toast(`已带上 ${media.length} 张图`);
         }
-    } catch (error) {
-        console.error('[image-deck] attaching image failed', error);
-        toast(`图片没带上：${shortError(error)}`);
-    } finally {
-        clearArmed(true);
     }
+    if (failed) {
+        toast(`有 ${failed} 张没带上`);
+    }
+    clearArmed(true);
 }
 
 /* ------------------------------------------------------------------ *
